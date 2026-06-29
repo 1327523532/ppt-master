@@ -15,7 +15,7 @@ import re
 import json
 import html
 from pathlib import Path
-from typing import List, Dict, Tuple
+from typing import List, Dict, Tuple, Optional
 from collections import Counter, defaultdict
 from xml.etree import ElementTree as ET
 
@@ -44,6 +44,47 @@ except ImportError:
 
 HEX_VALUE_RE = re.compile(r"#[0-9A-Fa-f]{3,8}")
 SVG_NS = "http://www.w3.org/2000/svg"
+
+# --- persistent_chrome structural integrity (lenovo-footer-missing-letters) ---
+# The Lenovo footer brand mark is the SVG group `<g id="lenovo-footer-mark">`,
+# composed of one red `<rect>` plus the white letterform `<path>` glyphs
+# ("L", "e", "n", "o", "v", "o"). Unlike other persistent_chrome markers it has
+# a fixed, locked glyph content, so its check is strengthened from a presence
+# test into a structural integrity test: the group must still carry its glyph
+# paths, not merely the id substring. See
+# .kiro/specs/lenovo-footer-missing-letters/design.md.
+FOOTER_MARK_ID = "lenovo-footer-mark"
+# Fallback locked glyph-path count when neither spec_lock nor the deck template
+# can supply it (the Lenovo footer carries 6: "L", "e", "n", "o", "v", "o").
+FOOTER_MARK_DEFAULT_GLYPH_PATHS = 6
+# spec_lock `## persistent_chrome` keys that may declare the required count,
+# making the rule data-driven rather than hardcoded to Lenovo.
+_GLYPH_COUNT_LOCK_KEYS = ("min_glyph_paths", "min_shapes")
+
+
+def _count_marker_group_paths(content: str, marker: str) -> Optional[int]:
+    """Count `<path` children inside the ``<g id="marker">…</g>`` subtree.
+
+    Locates the marker group's opening ``<g … id="marker" …>`` tag (tolerant of
+    attribute order, quote style, and whitespace) and counts ``<path``
+    occurrences up to its matching ``</g>``. The footer group contains no nested
+    ``<g>``, so a bounded scan to the next ``</g>`` is sufficient and robust to
+    attribute reordering / indentation noise.
+
+    Returns the glyph-path count, or None when the id is present in the page but
+    not as a ``<g>`` group open tag (so the caller leaves such inputs untouched).
+    """
+    open_tag = re.compile(
+        r'<g\b[^>]*\bid\s*=\s*["\']' + re.escape(marker) + r'["\'][^>]*>'
+    )
+    m = open_tag.search(content)
+    if not m:
+        return None
+    start = m.end()
+    end = content.find('</g>', start)
+    subtree = content[start:] if end == -1 else content[start:end]
+    return subtree.count('<path')
+
 
 # Ramp envelope for font-size drift detection.
 # From design_spec_reference.md §IV — Font Size Hierarchy: the ramp spans
@@ -222,6 +263,10 @@ class SVGQualityChecker:
         # the global summary in _print_chrome_summary so the exit gate honors
         # a dropped footer / page-number on a non-exempt page.
         self._chrome_issues: List[Tuple[str, str]] = []
+        # Cache for the locked glyph-path count of a structural marker derived
+        # from the deck template (see _required_marker_glyph_paths). Keyed by
+        # marker id; value is the int count or None when not derivable.
+        self._marker_glyph_count_cache: Dict[str, Optional[int]] = {}
 
     def check_file(self, svg_file: str, expected_format: str = None) -> Dict:
         """
@@ -1210,6 +1255,95 @@ class SVGQualityChecker:
                     f"spec_lock.md persistent_chrome.exempt_pages if it is a "
                     f"full-bleed layout.",
                 ))
+            # Structural integrity: for markers whose locked glyph content is
+            # known (the Lenovo footer mark), a present id is not enough — the
+            # group must still carry its letterform <path> glyphs. A footer
+            # group emptied to the bare red <rect> keeps the id substring but is
+            # visibly broken, so the presence test alone lets it through.
+            present = [m for m in markers if m not in missing]
+            for marker in present:
+                required = self._required_marker_glyph_paths(marker, chrome, svg_file)
+                if required is None:
+                    continue  # presence-only marker — keep existing semantics
+                found = _count_marker_group_paths(content, marker)
+                if found is None:
+                    continue  # id present but not as a <g> group — leave as-is
+                if found < required:
+                    self._chrome_issues.append((
+                        'error',
+                        f"{svg_file.name}: degraded persistent_chrome marker "
+                        f"[{marker}] — footer mark present but glyph content "
+                        f"dropped (found {found} of {required} letterform "
+                        f"<path> glyphs inside <g id=\"{marker}\">). Reproduce "
+                        f"the locked footer block verbatim with ALL child glyph "
+                        f"paths (executor-base.md §1.2), or add this page to "
+                        f"spec_lock.md persistent_chrome.exempt_pages if it is a "
+                        f"full-bleed layout.",
+                    ))
+
+    def _required_marker_glyph_paths(self, marker: str, chrome: Dict,
+                                     svg_file: Path) -> Optional[int]:
+        """Required `<path>` glyph count for a structural marker, or None.
+
+        Returns None for markers that have no structural expectation (every
+        marker other than the Lenovo footer mark keeps presence-only
+        semantics, preserving requirement 3.5). The count is data-driven:
+
+        1. An explicit ``min_glyph_paths`` / ``min_shapes`` key declared under
+           ``## persistent_chrome`` in spec_lock.md wins (lets non-Lenovo decks
+           opt into a structural rule without code changes).
+        2. Otherwise, for the footer mark, the locked count is derived from the
+           deck template's footer group (the locked reference).
+        3. Failing that, fall back to the known Lenovo footer count (6).
+        """
+        for key in _GLYPH_COUNT_LOCK_KEYS:
+            raw = chrome.get(key)
+            if raw:
+                try:
+                    return max(0, int(str(raw).strip()))
+                except (TypeError, ValueError):
+                    pass
+        if marker != FOOTER_MARK_ID:
+            return None
+        derived = self._template_marker_glyph_paths(marker, svg_file)
+        if derived is not None:
+            return derived
+        return FOOTER_MARK_DEFAULT_GLYPH_PATHS
+
+    def _template_marker_glyph_paths(self, marker: str,
+                                     svg_file: Path) -> Optional[int]:
+        """Derive a marker's locked glyph-path count from the deck template.
+
+        Reads the bundled Lenovo-Light deck template footer group (the locked
+        reference) and counts its `<path>` children. Cached per marker. Returns
+        None when no template copy is resolvable so the caller can fall back.
+        """
+        if marker in self._marker_glyph_count_cache:
+            return self._marker_glyph_count_cache[marker]
+
+        count: Optional[int] = None
+        # Bundled template: skills/ppt-master/templates/decks/Lenovo-Light/*.svg
+        # relative to this script at skills/ppt-master/scripts/.
+        template_dir = (Path(__file__).resolve().parent.parent
+                        / 'templates' / 'decks' / 'Lenovo-Light')
+        search_dirs = [template_dir]
+        for tdir in search_dirs:
+            if not tdir.is_dir():
+                continue
+            for tpl in sorted(tdir.glob('*.svg')):
+                try:
+                    text = tpl.read_text(encoding='utf-8')
+                except OSError:
+                    continue
+                found = _count_marker_group_paths(text, marker)
+                if found:
+                    count = found
+                    break
+            if count is not None:
+                break
+
+        self._marker_glyph_count_cache[marker] = count
+        return count
 
     def _check_template_contract(self, dir_path: Path,
                                  svg_files: List[Path]) -> None:
