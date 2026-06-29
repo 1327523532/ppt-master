@@ -85,11 +85,13 @@ Deck templates (Lenovo-Light and any `kind: deck`) repeat **page furniture** on 
 
 **Rule**: when `spec_lock.md` has a `## persistent_chrome` section, every marker listed under `markers` MUST be reproduced **verbatim** — same SVG `id`, geometry, and fill, plus the page-number text element — on **every page except those listed in `exempt_pages`**. This holds regardless of the page's `page_rhythm` (`anchor` / `dense` / `breathing`): chrome is locked furniture, never free-design content, and `breathing` does **not** license dropping it.
 
-- Copy the marker group (e.g. `<g id="lenovo-footer-mark">…</g>`) and the page-number text from the page's `page_layouts` template SVG into the generated page unchanged; substitute only the live page number for `{{PAGE_NUM}}`.
+**Hard rule — reproduce the WHOLE marker group**: a marker group is its full subtree, not its id. When reproducing a `persistent_chrome` group (e.g. `<g id="lenovo-footer-mark">`), copy the **entire** `<g>…</g>` — the red `<rect>` **and all of its child letterform `<path>` glyphs** (the six "Lenovo" letters). Emitting the group `id` and the red `<rect>` alone, with the glyph `<path>` children dropped, renders as a red block with the word "Lenovo" missing — a degraded footer, not a valid reproduction.
+
+- Copy the marker group (e.g. `<g id="lenovo-footer-mark">…</g>`) and the page-number text from the page's `page_layouts` template SVG into the generated page unchanged — every child element of the group included — and substitute only the live page number for `{{PAGE_NUM}}`.
 - `exempt_pages` are the full-bleed layouts whose design intentionally omits the footer (e.g. Lenovo `04d_content_three_deep` — white page number only, no footer mark). Do not add the footer to an exempt page, and do not drop it from a non-exempt one.
 - If `persistent_chrome` is absent, there is no chrome to enforce (free-design or furniture-less template) — generate normally.
 
-**Validation**: `svg_quality_checker.py` treats a non-exempt page missing a declared marker as an **error** (non-zero exit) — the same gate that blocks Step 7 for banned features and viewBox drift.
+**Validation**: `svg_quality_checker.py` treats a non-exempt page missing a declared marker as an **error** (non-zero exit) — the same gate that blocks Step 7 for banned features and viewBox drift. The checker also structurally verifies the footer mark carries its full glyph-path count (`_check_persistent_chrome_contract`): a footer group present by `id` but emptied of its letterform `<path>` children — a rect-only footer — is now a hard error, not a pass.
 
 ### Page-Template Mapping Declaration (Required Output)
 
