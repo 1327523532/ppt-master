@@ -2458,6 +2458,198 @@ class AggregatedProjectErrorSummaryTests(unittest.TestCase):
                 good_res['diagnostics'],
             )
 
+    def _write_theme_page(self, svg_dir: Path, name: str, theme: str | None = None,
+                          layout: str | None = None) -> None:
+        attrs = ''
+        if theme is not None:
+            attrs += f' data-pptx-theme="{theme}"'
+        if layout is not None:
+            attrs += (
+                f' data-pptx-master="m" data-pptx-master-name="M"'
+                f' data-pptx-layout="{layout}" data-pptx-layout-name="L"'
+            )
+        (svg_dir / name).write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" lang="zh-CN" '
+            f'data-pptx-page-role="content" font-family="Arial, Microsoft YaHei"{attrs}>'
+            '<rect width="1280" height="720" fill="#FFFFFF"/>'
+            '<g id="body" data-pptx-bounds="72 150 600 100">'
+            '<text x="72" y="190" font-size="24" fill="#111111">内容摘要</text></g></svg>',
+            encoding='utf-8',
+        )
+
+    def test_single_theme_lock_flags_mixed_theme_pages(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            svg_dir = Path(tmp) / 'svg_output'
+            svg_dir.mkdir()
+            self._write_theme_page(svg_dir, '01_light.svg', theme='light')
+            self._write_theme_page(svg_dir, '02_dark.svg', theme='dark')
+            checker = SVGQualityChecker(quick_generate=True)
+            checker.check_directory(str(svg_dir))
+            self.assertEqual(
+                [(severity, kind) for severity, kind, _ in checker._theme_consistency_issues],
+                [('error', 'mixed_theme_polarity')],
+            )
+            issue, = [d for d in checker._project_diagnostics() if d['rule'] == 'mixed_theme_polarity']
+            self.assertEqual(issue['severity'], 'error')
+            self.assertIn('light=', issue['message'])
+            self.assertIn('dark=', issue['message'])
+            self.assertIn('one theme pack', issue['fix_hint'])
+
+    def test_single_theme_lock_accepts_single_and_unmarked_decks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            svg_dir = Path(tmp) / 'svg_output'
+            svg_dir.mkdir()
+            self._write_theme_page(svg_dir, '01_light.svg', theme='light')
+            self._write_theme_page(svg_dir, '02_light.svg', theme='light')
+            checker = SVGQualityChecker(quick_generate=True)
+            checker.check_directory(str(svg_dir))
+            self.assertEqual(checker._theme_consistency_issues, [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            svg_dir = Path(tmp) / 'svg_output'
+            svg_dir.mkdir()
+            self._write_theme_page(svg_dir, '01_plain.svg')
+            self._write_theme_page(svg_dir, '02_plain.svg')
+            checker = SVGQualityChecker(quick_generate=True)
+            checker.check_directory(str(svg_dir))
+            self.assertEqual(checker._theme_consistency_issues, [])
+
+    def test_single_theme_lock_uses_installed_template_layout_map(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp)
+            svg_dir = project / 'svg_output'
+            templates_dir = project / 'templates'
+            svg_dir.mkdir()
+            templates_dir.mkdir()
+            (templates_dir / '04_dark.svg').write_text(
+                '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" '
+                'data-pptx-layout="content_dark" data-pptx-theme="dark"/>',
+                encoding='utf-8',
+            )
+            self._write_theme_page(svg_dir, '01_light.svg', theme='light')
+            self._write_theme_page(svg_dir, '02_dark.svg', layout='content_dark')
+            checker = SVGQualityChecker(quick_generate=True)
+            checker.check_directory(str(project))
+            self.assertEqual(
+                [(severity, kind) for severity, kind, _ in checker._theme_consistency_issues],
+                [('error', 'mixed_theme_polarity')],
+            )
+
+    def _write_governance_page(self, svg_dir: Path, name: str, *, page_role: str = "content",
+                               role: str | None = None, composition: str | None = None,
+                               cta: dict | None = None, extra: str = "") -> None:
+        attrs = f' data-pptx-page-role="{page_role}"'
+        if role:
+            attrs += f' data-pptx-message-role="{role}"'
+        if composition:
+            attrs += f' data-pptx-composition="{composition}"'
+        for key, value in (cta or {}).items():
+            attrs += f' data-pptx-{key}="{value}"'
+        (svg_dir / name).write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" lang="zh-CN" '
+            f'font-family="Arial, Microsoft YaHei"{attrs}>'
+            '<rect width="1280" height="720" fill="#FFFFFF"/>'
+            '<g id="body" data-pptx-bounds="72 150 600 100">'
+            '<text x="72" y="190" font-size="24" fill="#111111">内容摘要</text></g>'
+            f'{extra}</svg>',
+            encoding='utf-8',
+        )
+
+    def _write_message_audit(self, project: Path, **overrides) -> None:
+        checks = {
+            key: {"status": "pass", "evidence": f"{key} checked on the page roster"}
+            for key in (
+                "audience_wiiwm", "why_now", "opening_who_why_what_how", "answer_first",
+                "diagnostic_evidence", "closing_cta", "story_example", "progressive_reveal",
+            )
+        }
+        checks.update(overrides)
+        (project / "validation").mkdir(exist_ok=True)
+        (project / "validation" / "message_audit.json").write_text(
+            json.dumps({"schema": "ppt-master.message-audit.v1", "checks": checks}),
+            encoding="utf-8",
+        )
+
+    def test_message_governance_accepts_valid_structure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp)
+            svg_dir = project / "svg_output"
+            svg_dir.mkdir()
+            self._write_governance_page(svg_dir, "01_answer.svg", role="executive-answer", composition="hero-verdict")
+            self._write_governance_page(svg_dir, "02_argument.svg", role="argument", composition="editorial-split")
+            self._write_governance_page(svg_dir, "03_rec.svg", role="recommendation", composition="roadmap-cta", cta={
+                "cta-decision": "是否批准？",
+                "cta-scope": "一个团队",
+                "cta-success": "验证通过",
+                "cta-next": "TBD",
+            })
+            self._write_message_audit(project)
+            checker = SVGQualityChecker(quick_generate=True)
+            checker.check_directory(str(project))
+            self.assertEqual(checker._message_governance_issues, [])
+
+    def test_message_governance_flags_repeats_wrong_roles_and_missing_cta(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp)
+            svg_dir = project / "svg_output"
+            svg_dir.mkdir()
+            self._write_governance_page(svg_dir, "01_argument.svg", role="argument", composition="hero-verdict")
+            self._write_governance_page(svg_dir, "02_repeat.svg", role="argument", composition="hero-verdict")
+            self._write_governance_page(svg_dir, "03_tail.svg", role="evidence", composition="hero-verdict")
+            self._write_governance_page(svg_dir, "04_rec.svg", role="recommendation", composition="editorial-split")
+            checker = SVGQualityChecker(quick_generate=True)
+            checker.check_directory(str(project))
+            kinds = [kind for _sev, kind, _msg in checker._message_governance_issues]
+            self.assertGreaterEqual(kinds.count("layout_composition_repetition"), 3)
+            self.assertIn("message_role_structure", kinds)
+            self.assertIn("cta_decision_fields", kinds)
+            self.assertIn("message_audit_missing", kinds)
+
+    def test_message_governance_rejects_extra_content_on_fixed_ending(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp)
+            svg_dir = project / "svg_output"
+            svg_dir.mkdir()
+            self._write_governance_page(svg_dir, "01_answer.svg", role="executive-answer", composition="hero-verdict")
+            self._write_governance_page(
+                svg_dir, "02_ending.svg", page_role="ending",
+                extra='<text x="100" y="200" font-size="24" fill="#111111">额外文字</text>',
+            )
+            self._write_message_audit(project)
+            checker = SVGQualityChecker(quick_generate=True)
+            checker.check_directory(str(project))
+            kinds = [kind for _sev, kind, _msg in checker._message_governance_issues]
+            self.assertIn("fixed_ending_immutable", kinds)
+
+    def test_message_quality_warnings_for_redundancy_inventory_density_and_absolute(self) -> None:
+        chips = ''.join(
+            f'<rect x="{80 + (i % 6) * 130}" y="{420 + (i // 6) * 50}" width="110" height="38" rx="8" '
+            'fill="#FFFFFF" stroke="#E6E2E4"/>'
+            f'<text x="{135 + (i % 6) * 130}" y="{445 + (i // 6) * 50}" font-size="16">条目{i}</text>'
+            for i in range(16)
+        )
+        terms = ' '.join(f'TERM{i}' for i in range(12))
+        root = _parse_svg(
+            '<g id="title-slot" data-pptx-placeholder="title" data-pptx-bounds="80 40 1000 60">'
+            '<text id="title-carrier" data-pptx-carrier="true" x="80" y="80" font-size="42.67" '
+            'font-weight="bold" fill="#111111">全部仍是 RC 版本，底座已成型仍在快迭代期</text></g>'
+            '<g id="hero" data-pptx-bounds="80 160 1000 240">'
+            '<text x="80" y="260" font-size="66" font-weight="bold" fill="#111111">底座已成型</text>'
+            '<text x="80" y="340" font-size="58" font-weight="bold" fill="#E1251B">仍在 RC 快迭代期</text></g>'
+            f'<g id="chips" data-pptx-bounds="80 400 1000 220">{chips}'
+            f'<text x="80" y="380" font-size="17" fill="#111111">{terms}</text></g>',
+            'data-pptx-page-role="content" lang="zh-CN"', '0 0 1280 720',
+        )
+        result = _empty_result()
+        SVGQualityChecker()._check_message_quality(root, Path('01.svg'), result)
+        # `_details` is keyed by (severity, message); inspect recorded warning text instead.
+        warnings = '\n'.join(result['warnings'])
+        self.assertIn('overlap', warnings)
+        self.assertIn('equally weighted chip-like items', warnings)
+        self.assertIn('distinct technical/Latin terms', warnings)
+        self.assertIn('absolute wording', warnings)
+        self.assertEqual(result['errors'], [])
+
     def test_deck_visual_craft_warns_for_dominant_tables(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             svg_dir = Path(tmp) / 'svg_output'

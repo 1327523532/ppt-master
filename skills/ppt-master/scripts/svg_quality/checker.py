@@ -1394,6 +1394,8 @@ class SVGQualityChecker:
         self._communication_trace_issues: List[Tuple[str, str]] = []
         self._communication_traced_projects: set[Path] = set()
         self._pptx_structure_issues: List[Tuple[str, str]] = []
+        self._theme_consistency_issues: List[Tuple[str, str, str]] = []
+        self._message_governance_issues: List[Tuple[str, str, str]] = []
         self._visual_craft_issues: List[Tuple[str, str, str]] = []
         self._craft_pages: list[dict] = []
         self._has_incomplete_page_roster = False
@@ -1659,6 +1661,7 @@ class SVGQualityChecker:
                     self._check_opaque_pattern_overlay(root, result)
                     self._check_readability(root, svg_path, result, content)
                     self._check_cjk_orphan_wraps(root, result)
+                    self._check_message_quality(root, svg_path, result)
                     if self.canonical_authoring:
                         self._check_production_copy(root, result)
                     self._record_craft_page(root, svg_path)
@@ -8555,6 +8558,146 @@ class SVGQualityChecker:
         lines.append(''.join(current).strip())
         return [line for line in lines if line]
 
+    @staticmethod
+    def _normalize_claim_text(value: str) -> str:
+        return re.sub(r'[^0-9a-z\u4e00-\u9fff]', '', value.lower())
+
+    @staticmethod
+    def _font_size_value(el: ET.Element) -> float | None:
+        raw = (el.get('font-size') or '').strip()
+        if not raw:
+            return None
+        try:
+            value = float(re.sub(r'(px|pt)$', '', raw))
+        except ValueError:
+            return None
+        return value if value > 0 else None
+
+    def _message_text_records(self, root: ET.Element):
+        """Yield (element, text, inherited context) for visible SVG text."""
+        def walk(el: ET.Element, in_defs: bool, in_placeholder: bool, in_layer: bool, inherited_size: float | None):
+            tag = _local_name(el)
+            if tag in {'defs', 'clipPath', 'mask', 'pattern', 'marker', 'symbol', 'metadata', 'title', 'desc'}:
+                return
+            ph = el.get('data-pptx-placeholder')
+            layer = el.get('data-pptx-layer')
+            placeholder = in_placeholder or tag == 'g' and ph is not None
+            layered = in_layer or layer is not None
+            size = self._font_size_value(el)
+            eff_size = size if size is not None else inherited_size
+            if tag == 'text':
+                text = ' '.join(''.join(el.itertext()).split())
+                if text:
+                    yield el, text, placeholder, layered, eff_size
+            for child in el:
+                yield from walk(child, in_defs, placeholder, layered, eff_size)
+        yield from walk(root, False, False, False, None)
+
+    def _check_message_quality(self, root: ET.Element, svg_path: Path, result: Dict) -> None:
+        """Advisory high-impact communication heuristics on one visible page."""
+        from difflib import SequenceMatcher
+        records = list(self._message_text_records(root))
+        # Title/subtitle text and size from structured slots (fallback: none)
+        title_parts, subtitle_parts = [], []
+        title_size = None
+        # Build parent map for placeholder grouping
+        parents = {child: parent for parent in root.iter() for child in parent}
+        for el, text, in_ph, layered, size in records:
+            cur = el
+            ph = None
+            while cur is not None:
+                if cur.get('data-pptx-placeholder') is not None:
+                    ph = cur.get('data-pptx-placeholder')
+                    break
+                cur = parents.get(cur)
+            if ph == 'title':
+                title_parts.append(text)
+                if size and (title_size is None or size > title_size):
+                    title_size = size
+            elif ph == 'subtitle':
+                subtitle_parts.append(text)
+        title_norm = self._normalize_claim_text(''.join(title_parts))
+        subtitle_norm = self._normalize_claim_text(''.join(subtitle_parts))
+        # Hero display text: large Slide-local text outside placeholders/layers
+        hero_items = []
+        base = title_size or 40.0
+        for el, text, in_ph, layered, size in records:
+            if in_ph or layered or size is None:
+                continue
+            if size >= max(44.0, base * 1.15):
+                y_raw = el.get('y') or '0'
+                try:
+                    y_num = float(re.sub(r'(px|pt)$', '', y_raw.strip()))
+                except ValueError:
+                    y_num = 0.0
+                hero_items.append((y_num, text))
+        hero_norm = self._normalize_claim_text(''.join(t for _, t in sorted(hero_items)))
+        if len(hero_norm) >= 6 and title_norm:
+            ratio = SequenceMatcher(None, title_norm, hero_norm).ratio()
+            sub_ratio = SequenceMatcher(None, subtitle_norm, hero_norm).ratio() if subtitle_norm else 0.0
+            if ratio >= 0.62 or sub_ratio >= 0.62:
+                best = max(ratio, sub_ratio)
+                hint = 'State the claim once: let the title or the hero carry it, not both.'
+                diagnostics.record(
+                    result, 'warning',
+                    f'Title/subtitle and the largest hero text overlap {best:.0%} after normalization; '
+                    'repeat the governing claim only once.',
+                    rule='redundant_claim_overlap', repair_kind='layout_decision',
+                    metrics={'overlap_ratio': round(best, 3)},
+                    fix_hint=hint,
+                )
+        # Feature inventory overload: many small chip-like rounded rects in slide-local groups
+        chip_count = 0
+        for grp in list(root):
+            if _local_name(grp) != 'g' or grp.get('data-pptx-placeholder') is not None:
+                continue
+            if grp.get('data-pptx-layer') is not None:
+                continue
+            for rect in grp.iter():
+                if _local_name(rect) != 'rect':
+                    continue
+                try:
+                    w = float(re.sub(r'px$', '', (rect.get('width') or '0').strip()))
+                    h = float(re.sub(r'px$', '', (rect.get('height') or '0').strip()))
+                    rx = float(re.sub(r'px$', '', (rect.get('rx') or '0').strip()))
+                except ValueError:
+                    continue
+                if rx > 0 and 50 <= w <= 320 and 24 <= h <= 60:
+                    chip_count += 1
+        if chip_count >= 15:
+            diagnostics.record(
+                result, 'warning',
+                f'Page presents {chip_count} equally weighted chip-like items; consolidate into a few key clusters.',
+                rule='feature_inventory_overload', repair_kind='layout_decision',
+                metrics={'chip_count': chip_count},
+                fix_hint='Keep the 2-3 decision-relevant clusters; move the remaining inventory to speaker notes or backup.',
+            )
+        # Technical term density: distinct tech-like Latin tokens in visible text
+        visible_text = ' '.join(text for _, text, _in_ph, layered, _size in records if not layered and (_size is None or _size >= 15.0))
+        tokens = re.findall(r'[A-Za-z][A-Za-z0-9./+-]*', visible_text)
+        stop = {'the','and','for','of','to','in','on','with','or','a','an','is','by','from','as'}
+        tech = sorted({t for t in tokens if len(t) >= 2 and t.lower() not in stop and (any(c.isupper() for c in t) or any(c in t for c in '/-.'))})
+        if len(tech) >= 12:
+            sample = ', '.join(tech[:6])
+            diagnostics.record(
+                result, 'warning',
+                f'Page uses {len(tech)} distinct technical/Latin terms ({sample}…); check executive readability.',
+                rule='term_density_warning', repair_kind='layout_decision',
+                metrics={'term_count': len(tech), 'sample': tech[:8]},
+                fix_hint='Add one plain-language translation line or move term detail into speaker notes.',
+            )
+        # Absolute wording in title/subtitle
+        claim_text = ' '.join(part for part in title_parts + subtitle_parts if part)
+        absolute = re.search(r'全部|所有|一律|始终|永远|从不|\ball\b|\balways\b|\bnever\b|\bevery\b', claim_text, re.I)
+        if absolute:
+            diagnostics.record(
+                result, 'warning',
+                f'Title/subtitle uses absolute wording "{absolute.group(0)}"; verify it matches page evidence or qualify it.',
+                rule='absolute_claim_check', repair_kind='semantic_decision',
+                metrics={'term': absolute.group(0)},
+                fix_hint='Replace absolute wording with an evidence-qualified claim unless every item truly matches.',
+            )
+
     def _check_production_copy(self, root: ET.Element, result: Dict) -> None:
         """Ask about visible editing or fitting directions. Never rewrite source text or disclosures."""
         editing = re.compile(
@@ -8798,6 +8941,268 @@ class SVGQualityChecker:
             'has_table': has_table,
             'dominant_table': dominant_table,
         })
+
+    def _check_message_governance(
+        self,
+        dir_path: Path,
+        svg_files: List[Path],
+    ) -> None:
+        """Enforce high-impact message roles, composition diversity, CTA fields, and fixed endings."""
+        if self.template_mode or self.partial_roster or len(svg_files) < 2:
+            return
+        project_path = self._resolve_project_path(dir_path)
+        templates_root = project_path / 'templates'
+        template_specs = []
+        if templates_root.is_dir():
+            template_specs = sorted(templates_root.glob('design_spec*.md'))
+        high_impact_active = False
+        composition_active = False
+        for spec in template_specs:
+            try:
+                text = spec.read_text(encoding='utf-8')
+            except OSError:
+                continue
+            if 'style_id: high-impact-communication' in text or spec.name == 'design_spec.style.high-impact-communication.md':
+                high_impact_active = True
+            if 'data-pptx-composition' in text or 'Content Layout Playbook' in text:
+                composition_active = True
+        page_rows = []
+        for svg_file in svg_files:
+            try:
+                root = ET.parse(svg_file).getroot()
+            except (OSError, ET.ParseError):
+                continue
+            if root.get('data-pptx-message-role') is not None:
+                high_impact_active = True
+            if root.get('data-pptx-composition') is not None:
+                composition_active = True
+            layout = (root.get('data-pptx-layout') or '').strip()
+            layout_name = (root.get('data-pptx-layout-name') or '').strip()
+            page_role = (root.get('data-pptx-page-role') or '').strip().lower()
+            page_rows.append((svg_file, root, layout, layout_name, page_role))
+
+        def is_fixed_role(layout: str, layout_name: str, page_role: str) -> bool:
+            if page_role in {'cover', 'toc', 'section', 'ending'}:
+                return True
+            key = (layout + ' ' + layout_name).lower()
+            return any(token in key for token in ('cover', 'agenda', 'toc', 'section', 'chapter', 'closing', 'ending', 'thanks', 'title_slide'))
+
+        content_rows = [
+            row for row in page_rows
+            if not is_fixed_role(row[2], row[3], row[4])
+        ]
+
+        # Fixed brand ending pages accept no Slide-local additions.
+        for svg_file, root, layout, layout_name, page_role in page_rows:
+            key = (layout + ' ' + layout_name).lower()
+            if not (page_role == 'ending' or 'closing' in key or 'ending' in key):
+                continue
+            extra = []
+            for child in list(root):
+                tag = _local_name(child)
+                if tag in {'defs', 'metadata'}:
+                    continue
+                if child.get('data-pptx-layer') in {'master', 'layout'}:
+                    continue
+                if child.get('id') == 'lenovo-master-background':
+                    continue
+                extra.append(child.get('id') or tag)
+            if extra:
+                self._message_governance_issues.append((
+                    'error', 'fixed_ending_immutable',
+                    f"{svg_file.name}: fixed ending pages accept no slide-local additions; found {extra}.",
+                ))
+
+        # Composition diversity
+        if composition_active and content_rows:
+            comps = []
+            for svg_file, root, *_ in content_rows:
+                comp = (root.get('data-pptx-composition') or '').strip()
+                if not re.fullmatch(r'[a-z][a-z0-9-]*', comp):
+                    self._message_governance_issues.append((
+                        'error', 'layout_composition_repetition',
+                        f"{svg_file.name}: content page must declare a valid root data-pptx-composition "
+                        "kebab-case archetype (e.g. hero-verdict, comparison, kpi-dashboard, process-timeline).",
+                    ))
+                else:
+                    comps.append((svg_file.name, comp))
+            for i in range(1, len(comps)):
+                if comps[i][1] == comps[i - 1][1]:
+                    self._message_governance_issues.append((
+                        'error', 'layout_composition_repetition',
+                        f"Adjacent content pages {comps[i-1][0]} and {comps[i][0]} repeat composition "
+                        f"'{comps[i][1]}'; vary the macro-composition for each content relationship.",
+                    ))
+            from collections import Counter as _Counter
+            counts = _Counter(comp for _, comp in comps)
+            for comp, count in counts.items():
+                if count > 2:
+                    self._message_governance_issues.append((
+                        'error', 'layout_composition_repetition',
+                        f"Composition '{comp}' is used on {count} content pages; a single macro-composition "
+                        "may appear at most twice in one deck.",
+                    ))
+            if len(comps) >= 5 and len(set(comp for _, comp in comps)) < 3:
+                self._message_governance_issues.append((
+                    'error', 'layout_composition_repetition',
+                    f"Deck uses only {len(set(comp for _, comp in comps))} composition type(s) across "
+                    f"{len(comps)} content pages; use at least 3 distinct compositions for a rich deck.",
+                ))
+
+        # Message role structure
+        valid_roles = {'executive-answer', 'argument', 'evidence', 'judgment', 'recommendation', 'call-to-action'}
+        if high_impact_active and content_rows:
+            roles = []
+            for svg_file, root, *_ in content_rows:
+                role = (root.get('data-pptx-message-role') or '').strip()
+                if role not in valid_roles:
+                    self._message_governance_issues.append((
+                        'error', 'message_role_structure',
+                        f"{svg_file.name}: content page must declare a valid root data-pptx-message-role "
+                        f"(one of {', '.join(sorted(valid_roles))}).",
+                    ))
+                else:
+                    roles.append((svg_file.name, root, role))
+            if roles:
+                if roles[0][2] != 'executive-answer':
+                    self._message_governance_issues.append((
+                        'error', 'message_role_structure',
+                        f"First content page {roles[0][0]} has role '{roles[0][2]}'; the first content page "
+                        "must be the executive-answer (answer-first contract).",
+                    ))
+                if roles[-1][2] not in {'recommendation', 'call-to-action'}:
+                    self._message_governance_issues.append((
+                        'error', 'message_role_structure',
+                        f"Last content page {roles[-1][0]} has role '{roles[-1][2]}'; the last content page "
+                        "must be a recommendation or call-to-action with a decision request.",
+                    ))
+                # CTA decision fields
+                for svg_file, root, role in roles:
+                    if role not in {'recommendation', 'call-to-action'}:
+                        continue
+                    missing = [
+                        name for name in (
+                            'data-pptx-cta-decision', 'data-pptx-cta-scope',
+                            'data-pptx-cta-success', 'data-pptx-cta-next',
+                        ) if not (root.get(name) or '').strip()
+                    ]
+                    if missing:
+                        self._message_governance_issues.append((
+                            'error', 'cta_decision_fields',
+                            f"{svg_file}: recommendation/CTA page is missing required CTA metadata: "
+                            + ', '.join(missing) + '. Unknown items must still be declared as TBD.',
+                        ))
+
+        # Structured message audit artifact
+        active_audit = high_impact_active or any(
+            (row[1].get('data-pptx-message-role') or '').strip() for row in page_rows
+        )
+        if active_audit:
+            audit_path = project_path / 'validation' / 'message_audit.json'
+            if not audit_path.is_file():
+                self._message_governance_issues.append((
+                    'error', 'message_audit_missing',
+                    'validation/message_audit.json is required for high-impact decks; write the structured '
+                    'audience/opening/evidence/CTA audit before publishing.',
+                ))
+            else:
+                try:
+                    payload = json.loads(audit_path.read_text(encoding='utf-8'))
+                except (OSError, ValueError) as exc:
+                    payload = None
+                    self._message_governance_issues.append((
+                        'error', 'message_audit_incomplete',
+                        f'validation/message_audit.json could not be parsed: {exc}.',
+                    ))
+                if payload is not None:
+                    required_checks = (
+                        'audience_wiiwm', 'why_now', 'opening_who_why_what_how', 'answer_first',
+                        'diagnostic_evidence', 'closing_cta', 'story_example', 'progressive_reveal',
+                    )
+                    checks = payload.get('checks') if isinstance(payload, dict) else None
+                    problem = None
+                    if not isinstance(payload, dict) or payload.get('schema') != 'ppt-master.message-audit.v1':
+                        problem = 'schema must be "ppt-master.message-audit.v1"'
+                    elif not isinstance(checks, dict):
+                        problem = 'checks must be an object'
+                    else:
+                        for key in required_checks:
+                            item = checks.get(key)
+                            if not isinstance(item, dict):
+                                problem = f'missing check: {key}'
+                                break
+                            status = item.get('status')
+                            evidence = str(item.get('evidence') or '').strip()
+                            if status not in {'pass', 'na'}:
+                                problem = f'{key}.status must be "pass" or "na"'
+                                break
+                            if not evidence:
+                                problem = f'{key}.evidence must be non-empty'
+                                break
+                    if problem:
+                        self._message_governance_issues.append((
+                            'error', 'message_audit_incomplete',
+                            f'validation/message_audit.json incomplete: {problem}.',
+                        ))
+
+    def _check_theme_consistency(
+        self,
+        dir_path: Path,
+        svg_files: List[Path],
+    ) -> None:
+        """Enforce a single light/dark theme family across one deck.
+
+        Pages may declare their theme polarity with the root attribute
+        ``data-pptx-theme="light|dark"`` directly, or inherit it from an
+        installed template prototype carrying the same ``data-pptx-layout``
+        key and ``data-pptx-theme`` marker. Pages without either marker are
+        left out of the comparison so free-design decks stay unaffected.
+        """
+        if self.template_mode or self.partial_roster or len(svg_files) < 2:
+            return
+        project_path = self._resolve_project_path(dir_path)
+        layout_themes: Dict[str, str] = {}
+        seen_templates: set[Path] = set()
+        for templates_dir in (dir_path / 'templates', project_path / 'templates'):
+            try:
+                template_key = templates_dir.resolve()
+            except OSError:
+                template_key = templates_dir
+            if template_key in seen_templates or not templates_dir.is_dir():
+                continue
+            seen_templates.add(template_key)
+            for prototype in sorted(templates_dir.glob('*.svg')):
+                try:
+                    root = ET.parse(prototype).getroot()
+                except (OSError, ET.ParseError):
+                    continue
+                layout = (root.get('data-pptx-layout') or '').strip()
+                theme = (root.get('data-pptx-theme') or '').strip().lower()
+                if layout and theme in {'light', 'dark'}:
+                    existing = layout_themes.get(layout)
+                    if existing is not None and existing != theme:
+                        continue
+                    layout_themes[layout] = theme
+        page_themes: Dict[str, List[str]] = {'light': [], 'dark': []}
+        for svg_file in svg_files:
+            try:
+                root = ET.parse(svg_file).getroot()
+            except (OSError, ET.ParseError):
+                continue
+            theme = (root.get('data-pptx-theme') or '').strip().lower()
+            if theme not in {'light', 'dark'}:
+                layout = (root.get('data-pptx-layout') or '').strip()
+                theme = layout_themes.get(layout, '')
+            if theme in page_themes:
+                page_themes[theme].append(svg_file.name)
+        if page_themes['light'] and page_themes['dark']:
+            self._theme_consistency_issues.append((
+                'error',
+                'mixed_theme_polarity',
+                "Deck mixes light and dark theme pages (single-theme lock): "
+                f"light={page_themes['light']}; dark={page_themes['dark']}. "
+                "Choose one theme pack and use only its prototypes for the whole deck.",
+            ))
 
     def _check_deck_visual_craft(self) -> None:
         """Warn about table overuse in presentation decks."""
@@ -10259,6 +10664,8 @@ class SVGQualityChecker:
                                 )
                             )
         if not self.template_mode and dir_path.is_dir():
+            self._check_theme_consistency(dir_path, svg_files)
+            self._check_message_governance(dir_path, svg_files)
             self._check_deck_visual_craft()
         return self.results
 
@@ -12522,6 +12929,12 @@ class SVGQualityChecker:
         # Explicit PowerPoint master/layout structure aggregation.
         self._print_pptx_structure_summary()
 
+        # Single-theme lock across structured template pages.
+        self._print_theme_consistency_summary()
+
+        # High-impact message roles, composition diversity, CTA, and fixed endings.
+        self._print_message_governance_summary()
+
         # Deck-level visual craft advisories.
         self._print_visual_craft_summary()
 
@@ -12860,6 +13273,22 @@ class SVGQualityChecker:
         for severity, message in self._communication_trace_issues:
             print(f"  [{severity.upper()}] {message}")
 
+    def _print_theme_consistency_summary(self):
+        """Print deck-level single-theme lock violations."""
+        if not self._theme_consistency_issues:
+            return
+        print("\n[THEME] Single-theme consistency check")
+        for severity, kind, message in self._theme_consistency_issues:
+            print(f"  [{severity.upper()}] [{kind}] {message}")
+
+    def _print_message_governance_summary(self):
+        """Print deck-level message, composition, CTA, and ending governance issues."""
+        if not self._message_governance_issues:
+            return
+        print("\n[MESSAGE] Message roles, composition diversity, CTA, and ending checks")
+        for severity, kind, message in self._message_governance_issues:
+            print(f"  [{severity.upper()}] [{kind}] {message}")
+
     def _print_visual_craft_summary(self):
         """Print deck-level visual craft advisory warnings."""
         if not self._visual_craft_issues:
@@ -12970,6 +13399,20 @@ class SVGQualityChecker:
         self.summary['warnings'] += len(structure_warnings)
         for severity, _msg in self._pptx_structure_issues:
             self.issue_types[f'pptx_structure_{severity}'] += 1
+
+        message_errors = [item for item in self._message_governance_issues if item[0] == 'error']
+        message_warnings = [item for item in self._message_governance_issues if item[0] == 'warning']
+        self.summary['errors'] += len(message_errors)
+        self.summary['warnings'] += len(message_warnings)
+        for severity, kind, _msg in self._message_governance_issues:
+            self.issue_types[f'message_{kind}_{severity}'] += 1
+
+        theme_errors = [item for item in self._theme_consistency_issues if item[0] == 'error']
+        theme_warnings = [item for item in self._theme_consistency_issues if item[0] == 'warning']
+        self.summary['errors'] += len(theme_errors)
+        self.summary['warnings'] += len(theme_warnings)
+        for severity, kind, _msg in self._theme_consistency_issues:
+            self.issue_types[f'theme_{kind}_{severity}'] += 1
 
         craft_errors = [item for item in self._visual_craft_issues if item[0] == 'error']
         craft_warnings = [item for item in self._visual_craft_issues if item[0] == 'warning']
@@ -13117,6 +13560,14 @@ class SVGQualityChecker:
             'pptx_structure': [
                 {'severity': severity, 'message': message}
                 for severity, message in self._pptx_structure_issues
+            ],
+            'theme_consistency': [
+                {'severity': severity, 'kind': kind, 'message': message}
+                for severity, kind, message in self._theme_consistency_issues
+            ],
+            'message_governance': [
+                {'severity': severity, 'kind': kind, 'message': message}
+                for severity, kind, message in self._message_governance_issues
             ],
             'visual_craft': [
                 {'severity': severity, 'kind': kind, 'message': message}

@@ -304,6 +304,29 @@ _PROJECT_HINTS = {
     "template": "Reconcile the template roster and placeholders with its design_spec.md.",
     "communication_trace": "Match design_spec.md page IDs and declarations to the authored SVG roster.",
     "pptx_structure": "Check the reported Master/Layout and slot declarations against the selected prototype.",
+    "theme_consistency": "Use only light-theme or only dark-theme pages within one deck; do not mix theme packs.",
+    "mixed_theme_polarity": (
+        "Choose one theme pack from the installed template design_spec.md and rebuild mismatched pages "
+        "from prototypes in that same pack; never mix light and dark theme pages."
+    ),
+    "message_governance": "Fix message roles, composition diversity, CTA metadata, and fixed ending pages before publishing.",
+    "layout_composition_repetition": (
+        "Declare one distinct data-pptx-composition archetype per content page and vary the macro-composition "
+        "by content relationship; avoid adjacent or repeated skeletons."
+    ),
+    "message_role_structure": (
+        "Mark each content page with data-pptx-message-role; start with executive-answer and end with recommendation/call-to-action."
+    ),
+    "fixed_ending_immutable": "Use the fixed closing page as-is; add no slide-local text or shapes to it.",
+    "cta_decision_fields": (
+        "Add data-pptx-cta-decision / -scope / -success / -next fields on the recommendation page; use TBD for unknowns."
+    ),
+    "message_audit_missing": "Write validation/message_audit.json with the required audience/opening/evidence/CTA checks.",
+    "message_audit_incomplete": "Complete every message_audit.json check with status pass or na and non-empty evidence.",
+    "redundant_claim_overlap": "State the governing claim once: let either the title or the hero text carry it, not both.",
+    "feature_inventory_overload": "Consolidate equal-weight tag lists into 2-3 decision-relevant clusters and move detail to notes.",
+    "term_density_warning": "Add one plain-language translation line or move technical term detail into speaker notes.",
+    "absolute_claim_check": "Qualify absolute wording unless every item on the page evidence truly matches it.",
     "visual_craft": "Upgrade visual variety, surface depth, and native visual carriers before publishing.",
     "deck_table_overuse": (
         "Keep full-page tables within the reported limit. Use maps for regions, diagrams for processes, "
